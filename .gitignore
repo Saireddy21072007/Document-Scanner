@@ -1,0 +1,46 @@
+# --- Secrets & local config ---------------------------------------------------
+.env
+.env.*
+!.env.example
+backend/.seed-credentials
+.claude/settings.local.json
+
+# --- Customer / generated data (never commit documents or financial records) ---
+backend/storage/
+backend/*.db
+backend/*.db-*
+datasets/synthetic/
+datasets/private/
+*.pdf
+*.jpg
+*.jpeg
+*.png
+*.tif
+*.tiff
+!frontend/public/**/*.png
+!docs/**/*.png
+
+# --- Python --------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+htmlcov/
+.coverage
+
+# --- Node ----------------------------------------------------------------------
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
+
+# --- OS / editors ----------------------------------------------------------------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json

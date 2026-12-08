@@ -1,0 +1,145 @@
+# Local full stack: Postgres, Redis, S3-compatible storage (SeaweedFS), Mailpit, migrations, API, Celery workers, web.
+#
+#   docker compose up --build -d          # first run builds the images (several minutes)
+#   open http://localhost:3000          (emails sent by the app: http://localhost:8025)
+#
+# Optional settings go in .env.docker (git-ignored), e.g. SECRET_KEY=...
+# Host ports can be changed if 3000/8000 are taken:  WEB_PORT=3100 API_PORT=8100 docker compose up -d
+# Credentials below are local-development placeholders only - never use them in production.
+
+name: finflow
+
+x-backend: &backend
+  image: finflow-backend:latest   # built once by the api service, shared by migrate and worker
+  env_file:
+    - path: .env.docker
+      required: false
+  environment: &backend_env
+    DATABASE_URL: postgresql+psycopg://finflow:finflow@postgres:5432/finflow
+    REDIS_URL: redis://redis:6379/0
+    PROCESSING_MODE: celery
+    STORAGE_BACKEND: s3
+    S3_ENDPOINT_URL: http://storage:8333
+    S3_SERVER_SIDE_ENCRYPTION: ""   # SeaweedFS: encrypt the volume instead; use AES256 on AWS S3
+    S3_BUCKET: finflow-documents
+    S3_ACCESS_KEY: finflow
+    S3_SECRET_KEY: finflow-dev-only
+    RATE_LIMIT_BACKEND: redis
+    PUBLIC_APP_URL: http://localhost:${WEB_PORT:-3000}
+    # Local mail catcher; replace with a real SMTP relay (SES, Postmark, ...) in production.
+    SMTP_HOST: mailpit
+    SMTP_PORT: "1025"
+    SMTP_STARTTLS: "false"
+    SMTP_FROM: FinFlow AI <no-reply@finflow.localhost>
+    # Every upload is virus-scanned by ClamAV before it is stored (uploads are refused while it is down).
+    AV_SCANNER: clamav
+    CLAMAV_HOST: clamav
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: finflow
+      POSTGRES_PASSWORD: finflow
+      POSTGRES_DB: finflow
+    ports: ["127.0.0.1:${PG_PORT:-5432}:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U finflow"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:${REDIS_PORT:-6379}:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
+  storage:
+    # S3-compatible object storage (SeaweedFS). In production use AWS S3 or another managed S3 service.
+    image: chrislusf/seaweedfs:latest
+    command: server -dir=/data -ip.bind=0.0.0.0 -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json
+    volumes:
+      - objectdata:/data
+      - ./infrastructure/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+    ports: ["127.0.0.1:${S3_PORT:-8333}:8333"]
+
+  clamav:
+    # Official ClamAV image. First start downloads virus signatures (a few minutes, ~1.5 GB RAM).
+    image: clamav/clamav:stable
+    volumes: [clamdb:/var/lib/clamav]
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      start_period: 600s
+      retries: 5
+
+  mailpit:
+    # Catches all outgoing email for local testing: inbox at http://localhost:8025
+    image: axllent/mailpit:latest
+    ports: ["127.0.0.1:${MAILPIT_PORT:-8025}:8025"]
+
+  storage-init:
+    # Creates the documents bucket (waits until the storage service is up).
+    <<: *backend
+    command: python /init/create_bucket.py
+    volumes: ["./infrastructure/seaweedfs/create_bucket.py:/init/create_bucket.py:ro"]
+    depends_on: [storage]
+    restart: "no"
+
+  migrate:
+    <<: *backend
+    command: alembic upgrade head
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    <<: *backend
+    build: ./backend
+    environment:
+      <<: *backend_env
+      # Trust X-Forwarded-For from the web proxy so rate limits and audit logs see the real client IP.
+      # Only safe while the API is reachable solely through that proxy. In production list the proxy's IPs.
+      FORWARDED_ALLOW_IPS: "*"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      storage-init: { condition: service_completed_successfully }
+      clamav: { condition: service_healthy }
+    ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 10s
+      retries: 10
+
+  worker:
+    <<: *backend
+    command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=${WORKER_CONCURRENCY:-2}
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      storage-init: { condition: service_completed_successfully }
+
+  web:
+    build: ./frontend
+    image: finflow-web:latest
+    environment:
+      API_ORIGIN: http://api:8000
+    depends_on:
+      api: { condition: service_healthy }
+
+  edge:
+    # Public entry point (nginx). Sets the real client IP for rate limits and the audit log.
+    image: nginx:1.27-alpine
+    volumes: ["./infrastructure/nginx/compose.conf:/etc/nginx/conf.d/default.conf:ro"]
+    depends_on: [web]
+    ports: ["127.0.0.1:${WEB_PORT:-3000}:80"]
+
+volumes:
+  pgdata:
+  clamdb:
+  objectdata:
